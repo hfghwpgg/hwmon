@@ -103,8 +103,11 @@ private:
     }
     if (bar->value() != before && m_dragMime) {
       // Refresh the drop indicator for the row that is now under the stationary pointer.
-      QDragMoveEvent refresh(QPointF(m_dragPos), m_dragActions, m_dragMime, m_dragButtons,
+      // removing QPointF there fixes compilation on older Qt version
+      QDragMoveEvent refresh(m_dragPos, m_dragActions, m_dragMime, m_dragButtons,
                              m_dragModifiers);
+      // QDragMoveEvent refresh(QPointF(m_dragPos), m_dragActions, m_dragMime, m_dragButtons,
+      //                        m_dragModifiers);
       QTreeView::dragMoveEvent(&refresh);
     }
   }
