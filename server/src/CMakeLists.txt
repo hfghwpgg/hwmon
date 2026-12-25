@@ -49,7 +49,7 @@ add_library(hwmonCore STATIC
     "Devices/RamDevice.cpp"
     "Devices/GPU/GpuDetector.cpp"
     "Libraries/NvmlLibrary.cpp"
-    "Libraries/RsmiLibrary.cpp"
+    "Libraries/AmdSmiLibrary.cpp"
     "Devices/GPU/AmdGpuDevice.cpp"
     "Devices/GPU/NvidiaGpuDevice.cpp"
     "Devices/GPU/IntelGpuDevice.cpp"

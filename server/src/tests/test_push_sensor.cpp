@@ -10,7 +10,7 @@
 
 namespace {
 
-// Sensor fed by its owner (NVML, ROCm SMI, i915 PMU) rather than by a file.
+// Sensor fed by its owner (NVML, AMD SMI, i915 PMU) rather than by a file.
 // The SourcePush is owned by the Sensor, so tests keep a borrowed pointer to
 // push values the same way a device does.
 struct PushSensorFixture {

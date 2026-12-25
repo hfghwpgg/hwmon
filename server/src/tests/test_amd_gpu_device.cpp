@@ -16,7 +16,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// exercises the sysfs backend only; the ROCm SMI path needs real hardware
+// exercises the sysfs backend only; the AMD SMI path needs real hardware
 class AmdGpuDeviceTest : public ::testing::Test {
 protected:
   void SetUp() override {

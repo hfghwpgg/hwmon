@@ -1,7 +1,7 @@
 #include "AmdGpuDevice.hpp"
 
-#include <array>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <iterator>
@@ -14,7 +14,7 @@
 
 #include "Devices/Device.hpp"
 #include "GpuDetector.hpp"
-#include "Libraries/RsmiLibrary.hpp"
+#include "Libraries/AmdSmiLibrary.hpp"
 #include "Sensor/Sensor.hpp"
 #include "Sensor/SensorType.hpp"
 #include "Sensor/Source.hpp"
@@ -22,21 +22,28 @@
 #include "SharedHwmonParser.hpp"
 #include "helpers.hpp"
 
+namespace {
+// AMD SMI marks unsupported readings with UINT16_MAX or UINT32_MAX
+constexpr bool isAvailable(uint64_t value) {
+  return value < UINT16_MAX;
+}
+} // namespace
+
 AmdGpuDevice::AmdGpuDevice(GpuCardInfo card, std::set<std::filesystem::path> &hwmonPaths) :
     AmdGpuDevice(std::move(card), hwmonPaths, true) {}
 
 AmdGpuDevice::AmdGpuDevice(GpuCardInfo card, std::set<std::filesystem::path> &hwmonPaths,
-                           bool allowRsmi) :
+                           bool allowAmdSmi) :
     Device(card.cardPath.filename().string(), DeviceType::GPU),
     card(std::move(card)),
     hwmonPaths(hwmonPaths),
-    allowRsmi(allowRsmi) {}
+    allowAmdSmi(allowAmdSmi) {}
 
 void AmdGpuDevice::initialize() {
   if (!card.hwmonPath.empty())
     hwmonPaths.erase(card.hwmonPath);
 
-  if (allowRsmi && setupRsmi()) {
+  if (allowAmdSmi && setupAmdSmi()) {
     addHwmonSensors(true);
     return;
   }
@@ -47,7 +54,7 @@ void AmdGpuDevice::initialize() {
 }
 
 void AmdGpuDevice::read() {
-  readRsmi();
+  readAmdSmi();
   for (const auto &sensor : sensors) {
     sensor->updateValue();
   }
@@ -69,222 +76,201 @@ nlohmann::json AmdGpuDevice::serialize() {
   return j;
 }
 
-// Returns the marketing name, falling back to the device name. Either
+// Returns the marketing name, falling back to the board's product name. Either
 // query can succeed with an empty string, so treat empty as "not available".
-std::string AmdGpuDevice::rsmiName() const {
-  std::array<char, RSMI_DEVICE_NAME_BUFFER_SIZE> buffer{};
-
-  const auto query = [&](auto getter) -> std::string {
-    buffer.fill('\0');
-    if (getter(rsmiIndex, buffer.data(), buffer.size()) != RSMI_STATUS_SUCCESS)
-      return {};
-    std::string value{buffer.data()};
-    return helpers::trim(value);
+std::string AmdGpuDevice::amdSmiName() const {
+  const auto clean = [](const auto &buffer) {
+    std::string value{buffer, strnlen(buffer, sizeof(buffer))};
+    value = helpers::trim(value);
+    return value == "N/A" ? std::string{} : value;
   };
 
-  if (std::string market = query(rsmi->rsmi_dev_market_name_get); !market.empty())
-    return market;
-  return query(rsmi->rsmi_dev_name_get);
+  amdsmi_asic_info_t asic{};
+  if (amdSmi->amdsmi_get_gpu_asic_info(amdSmiHandle, &asic) == AMDSMI_STATUS_SUCCESS) {
+    if (std::string market = clean(asic.market_name); !market.empty())
+      return market;
+  }
+
+  amdsmi_board_info_t board{};
+  if (amdSmi->amdsmi_get_gpu_board_info(amdSmiHandle, &board) != AMDSMI_STATUS_SUCCESS)
+    return {};
+  return clean(board.product_name);
 }
 
 // Probes every metric once and only creates sensors for the ones the card
 // answers
-bool AmdGpuDevice::setupRsmi() {
-  rsmi = RsmiLibrary::acquire();
-  if (rsmi == nullptr)
+bool AmdGpuDevice::setupAmdSmi() {
+  amdSmi = AmdSmiLibrary::acquire();
+  if (amdSmi == nullptr)
     return false;
 
-  if (!rsmi->findIndexByPciAddress(card.pciAddress, rsmiIndex)) {
-    rsmi.reset();
+  if (!amdSmi->getHandleByPciAddress(card.pciAddress, amdSmiHandle)) {
+    amdSmi.reset();
     return false;
   }
 
-  name = rsmiName();
+  name = amdSmiName();
   if (name.empty()) {
-    SPDLOG_WARN("ROCm SMI: failed to get device name for {}", card.pciAddress);
+    SPDLOG_WARN("AMD SMI: failed to get device name for {}", card.pciAddress);
     name = sysfsName();
   }
 
-  int64_t temp = 0;
-  if (rsmi->rsmi_dev_temp_metric_get(rsmiIndex, RSMI_TEMP_TYPE_EDGE, RSMI_TEMP_CURRENT, &temp) ==
-      RSMI_STATUS_SUCCESS) {
-    rsmiSensors.temp_edge = Sensor::addPushSensor<ScaleTransform>(
-        sensors, {.name = "GPU core", .type = SensorType::TEMPERATURE}, name);
+  const auto addTemperature = [this](amdsmi_temperature_type_t type, const char *sensorName) {
+    int64_t temp = 0;
+    if (amdSmi->amdsmi_get_temp_metric(amdSmiHandle, type, AMDSMI_TEMP_CURRENT, &temp) !=
+        AMDSMI_STATUS_SUCCESS)
+      return static_cast<PushSource *>(nullptr);
+    return Sensor::addPushSensor<ScaleTransform>(
+        sensors, {.name = sensorName, .type = SensorType::TEMPERATURE, .rawDivider = 1}, name);
+  };
+  amdSmiSensors.temp_edge = addTemperature(AMDSMI_TEMPERATURE_TYPE_EDGE, "GPU core");
+  amdSmiSensors.temp_junction = addTemperature(AMDSMI_TEMPERATURE_TYPE_HOTSPOT, "GPU hotspot");
+  amdSmiSensors.temp_vram = addTemperature(AMDSMI_TEMPERATURE_TYPE_VRAM, "GPU memory");
+
+  amdsmi_engine_usage_t usage{};
+  if (amdSmi->amdsmi_get_gpu_activity(amdSmiHandle, &usage) == AMDSMI_STATUS_SUCCESS) {
+    if (isAvailable(usage.gfx_activity)) {
+      amdSmiSensors.gpuBusy = Sensor::addPushSensor<ScaleTransform>(
+          sensors, {.name = "GPU utilization", .type = SensorType::UTILIZATION}, name);
+    }
+    if (isAvailable(usage.umc_activity)) {
+      amdSmiSensors.memBusy = Sensor::addPushSensor<ScaleTransform>(
+          sensors, {.name = "VRAM utilization", .type = SensorType::UTILIZATION}, name);
+    }
   }
 
-  if (rsmi->rsmi_dev_temp_metric_get(rsmiIndex, RSMI_TEMP_TYPE_JUNCTION, RSMI_TEMP_CURRENT,
-                                     &temp) == RSMI_STATUS_SUCCESS) {
-    rsmiSensors.temp_junction = Sensor::addPushSensor<ScaleTransform>(
-        sensors, {.name = "GPU hotspot", .type = SensorType::TEMPERATURE}, name);
+  const auto addClock = [this](amdsmi_clk_type_t type, const char *sensorName) {
+    if (amdSmi->getCurrentClockMhz(amdSmiHandle, type) < 0)
+      return static_cast<PushSource *>(nullptr);
+    return Sensor::addPushSensor<ScaleTransform>(
+        sensors, {.name = sensorName, .type = SensorType::FREQUENCY, .rawDivider = 1}, name);
+  };
+  amdSmiSensors.sclk = addClock(AMDSMI_CLK_TYPE_SYS, "GPU core");
+  amdSmiSensors.socclk = addClock(AMDSMI_CLK_TYPE_SOC, "GPU SoC");
+  amdSmiSensors.mclk = addClock(AMDSMI_CLK_TYPE_MEM, "GPU memory");
+
+  amdsmi_power_info_t powerInfo{};
+  if (amdSmi->amdsmi_get_power_info(amdSmiHandle, &powerInfo) == AMDSMI_STATUS_SUCCESS &&
+      isAvailable(powerInfo.socket_power)) {
+    amdSmiSensors.power = Sensor::addPushSensor<ScaleTransform>(sensors,
+                                                                {
+                                                                    .name = "GPU power draw",
+                                                                    .type = SensorType::POWER,
+                                                                    .rawDivider = 1, // watts
+                                                                    .aggregateData = true,
+                                                                    .isPrimary = true,
+                                                                },
+                                                                name);
   }
 
-  if (rsmi->rsmi_dev_temp_metric_get(rsmiIndex, RSMI_TEMP_TYPE_MEMORY, RSMI_TEMP_CURRENT, &temp) ==
-      RSMI_STATUS_SUCCESS) {
-    rsmiSensors.temp_vram = Sensor::addPushSensor<ScaleTransform>(
-        sensors, {.name = "GPU memory", .type = SensorType::TEMPERATURE}, name);
-  }
-
-  uint32_t utilization = 0;
-  if (rsmi->rsmi_dev_busy_percent_get(rsmiIndex, &utilization) == RSMI_STATUS_SUCCESS) {
-    rsmiSensors.gpuBusy = Sensor::addPushSensor<ScaleTransform>(
-        sensors, {.name = "GPU utilization", .type = SensorType::UTILIZATION}, name);
-  }
-  if (rsmi->rsmi_dev_memory_busy_percent_get(rsmiIndex, &utilization) == RSMI_STATUS_SUCCESS) {
-    rsmiSensors.memBusy = Sensor::addPushSensor<ScaleTransform>(
-        sensors, {.name = "VRAM utilization", .type = SensorType::UTILIZATION}, name);
-  }
-
-  if (rsmi->getCurrentClockMhz(rsmiIndex, RSMI_CLK_TYPE_SYS) >= 0) {
-    rsmiSensors.sclk = Sensor::addPushSensor<ScaleTransform>(
-        sensors, {.name = "GPU core", .type = SensorType::FREQUENCY, .rawDivider = 1}, name);
-  }
-  if (rsmi->getCurrentClockMhz(rsmiIndex, RSMI_CLK_TYPE_SOC) >= 0) {
-    rsmiSensors.socclk = Sensor::addPushSensor<ScaleTransform>(
-        sensors, {.name = "GPU SoC", .type = SensorType::FREQUENCY, .rawDivider = 1}, name);
-  }
-  if (rsmi->getCurrentClockMhz(rsmiIndex, RSMI_CLK_TYPE_MEM) >= 0) {
-    rsmiSensors.mclk = Sensor::addPushSensor<ScaleTransform>(
-        sensors, {.name = "GPU memory", .type = SensorType::FREQUENCY, .rawDivider = 1}, name);
-  }
-
-  uint64_t power = 0;
-  if (rsmi->rsmi_dev_power_ave_get(rsmiIndex, 0, &power) == RSMI_STATUS_SUCCESS) {
-    rsmiSensors.power = Sensor::addPushSensor<ScaleTransform>(sensors,
-                                                              {
-                                                                  .name = "GPU power draw",
-                                                                  .type = SensorType::POWER,
-                                                                  .rawDivider = 0,
-                                                                  .aggregateData = true,
-                                                                  .isPrimary = true,
-                                                              },
-                                                              name);
-  }
-
-  uint64_t powerCap = 0;
-  if (rsmi->rsmi_dev_power_cap_get(rsmiIndex, 0, &powerCap) == RSMI_STATUS_SUCCESS) {
-    rsmiSensors.powerCap = Sensor::addPushSensor<ScaleTransform>(
+  amdsmi_power_cap_info_t capInfo{};
+  if (amdSmi->amdsmi_get_power_cap_info(amdSmiHandle, 0, &capInfo) == AMDSMI_STATUS_SUCCESS) {
+    amdSmiSensors.powerCap = Sensor::addPushSensor<ScaleTransform>(
         sensors, {.name = "GPU power cap", .type = SensorType::POWER}, name);
   }
 
   uint64_t vram = 0;
-  if (rsmi->rsmi_dev_memory_total_get(rsmiIndex, RSMI_MEM_TYPE_VRAM, &vram) ==
-      RSMI_STATUS_SUCCESS) {
-    rsmiSensors.vramTotal = Sensor::addPushSensor<ScaleTransform>(
+  if (amdSmi->amdsmi_get_gpu_memory_total(amdSmiHandle, AMDSMI_MEM_TYPE_VRAM, &vram) ==
+      AMDSMI_STATUS_SUCCESS) {
+    amdSmiSensors.vramTotal = Sensor::addPushSensor<ScaleTransform>(
         sensors, {.name = "GPU total memory", .type = SensorType::MEMORY}, name);
   }
-  if (rsmi->rsmi_dev_memory_usage_get(rsmiIndex, RSMI_MEM_TYPE_VRAM, &vram) ==
-      RSMI_STATUS_SUCCESS) {
-    rsmiSensors.vramUsed = Sensor::addPushSensor<ScaleTransform>(sensors,
-                                                                 {
-                                                                     .name = "GPU used memory",
-                                                                     .type = SensorType::MEMORY,
-                                                                     .rawDivider = 0,
-                                                                     .aggregateData = true,
-                                                                     .isPrimary = true,
-                                                                 },
-                                                                 name);
+  if (amdSmi->amdsmi_get_gpu_memory_usage(amdSmiHandle, AMDSMI_MEM_TYPE_VRAM, &vram) ==
+      AMDSMI_STATUS_SUCCESS) {
+    amdSmiSensors.vramUsed = Sensor::addPushSensor<ScaleTransform>(sensors,
+                                                                   {
+                                                                       .name = "GPU used memory",
+                                                                       .type = SensorType::MEMORY,
+                                                                       .rawDivider = 0,
+                                                                       .aggregateData = true,
+                                                                       .isPrimary = true,
+                                                                   },
+                                                                   name);
   }
 
   uint64_t tx = 0;
   uint64_t rx = 0;
-  if (rsmi->rsmi_dev_pci_throughput_get(rsmiIndex, &tx, &rx, nullptr) == RSMI_STATUS_SUCCESS) {
-    rsmiSensors.pcieTx = Sensor::addPushSensor<ScaleTransform>(
+  if (amdSmi->amdsmi_get_gpu_pci_throughput(amdSmiHandle, &tx, &rx, nullptr) ==
+      AMDSMI_STATUS_SUCCESS) {
+    amdSmiSensors.pcieTx = Sensor::addPushSensor<ScaleTransform>(
         sensors, {.name = "pcie_tx", .type = SensorType::THROUGHPUT}, name);
-    rsmiSensors.pcieRx = Sensor::addPushSensor<ScaleTransform>(
+    amdSmiSensors.pcieRx = Sensor::addPushSensor<ScaleTransform>(
         sensors, {.name = "pcie_rx", .type = SensorType::THROUGHPUT}, name);
   }
 
-  SPDLOG_INFO("using ROCm SMI for {} (index {})", name, rsmiIndex);
+  SPDLOG_INFO("using AMD SMI for {} ({})", name, card.pciAddress);
   return true;
 }
 
-void AmdGpuDevice::readRsmi() {
-  if (rsmi == nullptr)
+void AmdGpuDevice::readAmdSmi() {
+  if (amdSmi == nullptr)
     return;
 
-  if (rsmiSensors.temp_edge != nullptr) {
+  const auto readTemperature = [this](PushSource *sensor, amdsmi_temperature_type_t type) {
     int64_t temp = 0;
-    if (rsmi->rsmi_dev_temp_metric_get(rsmiIndex, RSMI_TEMP_TYPE_EDGE, RSMI_TEMP_CURRENT, &temp) ==
-        RSMI_STATUS_SUCCESS)
-      rsmiSensors.temp_edge->setValue(static_cast<double>(temp)); // millidegrees
+    if (sensor != nullptr && amdSmi->amdsmi_get_temp_metric(amdSmiHandle, type, AMDSMI_TEMP_CURRENT,
+                                                            &temp) == AMDSMI_STATUS_SUCCESS)
+      sensor->setValue(static_cast<double>(temp)); // degrees Celsius
+  };
+  readTemperature(amdSmiSensors.temp_edge, AMDSMI_TEMPERATURE_TYPE_EDGE);
+  readTemperature(amdSmiSensors.temp_junction, AMDSMI_TEMPERATURE_TYPE_HOTSPOT);
+  readTemperature(amdSmiSensors.temp_vram, AMDSMI_TEMPERATURE_TYPE_VRAM);
+
+  if (amdSmiSensors.gpuBusy != nullptr || amdSmiSensors.memBusy != nullptr) {
+    amdsmi_engine_usage_t usage{};
+    if (amdSmi->amdsmi_get_gpu_activity(amdSmiHandle, &usage) == AMDSMI_STATUS_SUCCESS) {
+      if (amdSmiSensors.gpuBusy != nullptr && isAvailable(usage.gfx_activity))
+        amdSmiSensors.gpuBusy->setValue(usage.gfx_activity);
+      if (amdSmiSensors.memBusy != nullptr && isAvailable(usage.umc_activity))
+        amdSmiSensors.memBusy->setValue(usage.umc_activity);
+    }
   }
 
-  if (rsmiSensors.temp_junction != nullptr) {
-    int64_t temp = 0;
-    if (rsmi->rsmi_dev_temp_metric_get(rsmiIndex, RSMI_TEMP_TYPE_JUNCTION, RSMI_TEMP_CURRENT,
-                                       &temp) == RSMI_STATUS_SUCCESS)
-      rsmiSensors.temp_junction->setValue(static_cast<double>(temp)); // millidegrees
-  }
-
-  if (rsmiSensors.temp_vram != nullptr) {
-    int64_t temp = 0;
-    if (rsmi->rsmi_dev_temp_metric_get(rsmiIndex, RSMI_TEMP_TYPE_MEMORY, RSMI_TEMP_CURRENT,
-                                       &temp) == RSMI_STATUS_SUCCESS)
-      rsmiSensors.temp_vram->setValue(static_cast<double>(temp)); // millidegrees
-  }
-
-  if (rsmiSensors.gpuBusy != nullptr) {
-    uint32_t utilization = 0;
-    if (rsmi->rsmi_dev_busy_percent_get(rsmiIndex, &utilization) == RSMI_STATUS_SUCCESS)
-      rsmiSensors.gpuBusy->setValue(utilization);
-  }
-
-  if (rsmiSensors.memBusy != nullptr) {
-    uint32_t utilization = 0;
-    if (rsmi->rsmi_dev_memory_busy_percent_get(rsmiIndex, &utilization) == RSMI_STATUS_SUCCESS)
-      rsmiSensors.memBusy->setValue(utilization);
-  }
-
-  if (rsmiSensors.sclk != nullptr) {
-    const long long clock = rsmi->getCurrentClockMhz(rsmiIndex, RSMI_CLK_TYPE_SYS);
+  const auto readClock = [this](PushSource *sensor, amdsmi_clk_type_t type) {
+    if (sensor == nullptr)
+      return;
+    const long long clock = amdSmi->getCurrentClockMhz(amdSmiHandle, type);
     if (clock >= 0)
-      rsmiSensors.sclk->setValue(clock);
+      sensor->setValue(clock);
+  };
+  readClock(amdSmiSensors.sclk, AMDSMI_CLK_TYPE_SYS);
+  readClock(amdSmiSensors.socclk, AMDSMI_CLK_TYPE_SOC);
+  readClock(amdSmiSensors.mclk, AMDSMI_CLK_TYPE_MEM);
+
+  if (amdSmiSensors.power != nullptr) {
+    amdsmi_power_info_t powerInfo{};
+    if (amdSmi->amdsmi_get_power_info(amdSmiHandle, &powerInfo) == AMDSMI_STATUS_SUCCESS &&
+        isAvailable(powerInfo.socket_power))
+      amdSmiSensors.power->setValue(static_cast<double>(powerInfo.socket_power)); // watts
   }
 
-  if (rsmiSensors.socclk != nullptr) {
-    const long long clock = rsmi->getCurrentClockMhz(rsmiIndex, RSMI_CLK_TYPE_SOC);
-    if (clock >= 0)
-      rsmiSensors.socclk->setValue(clock);
+  if (amdSmiSensors.powerCap != nullptr) {
+    amdsmi_power_cap_info_t capInfo{};
+    if (amdSmi->amdsmi_get_power_cap_info(amdSmiHandle, 0, &capInfo) == AMDSMI_STATUS_SUCCESS)
+      amdSmiSensors.powerCap->setValue(static_cast<double>(capInfo.power_cap)); // microwatts
   }
 
-  if (rsmiSensors.mclk != nullptr) {
-    const long long clock = rsmi->getCurrentClockMhz(rsmiIndex, RSMI_CLK_TYPE_MEM);
-    if (clock >= 0)
-      rsmiSensors.mclk->setValue(clock);
-  }
-
-  if (rsmiSensors.power != nullptr) {
-    uint64_t power = 0;
-    if (rsmi->rsmi_dev_power_ave_get(rsmiIndex, 0, &power) == RSMI_STATUS_SUCCESS)
-      rsmiSensors.power->setValue(static_cast<double>(power)); // microwatts
-  }
-
-  if (rsmiSensors.powerCap != nullptr) {
-    uint64_t powerCap = 0;
-    if (rsmi->rsmi_dev_power_cap_get(rsmiIndex, 0, &powerCap) == RSMI_STATUS_SUCCESS)
-      rsmiSensors.powerCap->setValue(static_cast<double>(powerCap)); // microwatts
-  }
-
-  if (rsmiSensors.vramTotal != nullptr) {
+  if (amdSmiSensors.vramTotal != nullptr) {
     uint64_t total = 0;
-    if (rsmi->rsmi_dev_memory_total_get(rsmiIndex, RSMI_MEM_TYPE_VRAM, &total) ==
-        RSMI_STATUS_SUCCESS)
-      rsmiSensors.vramTotal->setValue(static_cast<double>(total));
+    if (amdSmi->amdsmi_get_gpu_memory_total(amdSmiHandle, AMDSMI_MEM_TYPE_VRAM, &total) ==
+        AMDSMI_STATUS_SUCCESS)
+      amdSmiSensors.vramTotal->setValue(static_cast<double>(total));
   }
 
-  if (rsmiSensors.vramUsed != nullptr) {
+  if (amdSmiSensors.vramUsed != nullptr) {
     uint64_t used = 0;
-    if (rsmi->rsmi_dev_memory_usage_get(rsmiIndex, RSMI_MEM_TYPE_VRAM, &used) ==
-        RSMI_STATUS_SUCCESS)
-      rsmiSensors.vramUsed->setValue(static_cast<double>(used));
+    if (amdSmi->amdsmi_get_gpu_memory_usage(amdSmiHandle, AMDSMI_MEM_TYPE_VRAM, &used) ==
+        AMDSMI_STATUS_SUCCESS)
+      amdSmiSensors.vramUsed->setValue(static_cast<double>(used));
   }
 
-  if (rsmiSensors.pcieTx != nullptr) {
+  if (amdSmiSensors.pcieTx != nullptr) {
     uint64_t tx = 0;
     uint64_t rx = 0;
-    if (rsmi->rsmi_dev_pci_throughput_get(rsmiIndex, &tx, &rx, nullptr) == RSMI_STATUS_SUCCESS) {
-      rsmiSensors.pcieTx->setValue(static_cast<double>(tx));
-      rsmiSensors.pcieRx->setValue(static_cast<double>(rx));
+    if (amdSmi->amdsmi_get_gpu_pci_throughput(amdSmiHandle, &tx, &rx, nullptr) ==
+        AMDSMI_STATUS_SUCCESS) {
+      amdSmiSensors.pcieTx->setValue(static_cast<double>(tx));
+      amdSmiSensors.pcieRx->setValue(static_cast<double>(rx));
     }
   }
 }
