@@ -39,7 +39,19 @@ public:
   }
   void setIntervalMs(int ms);
 
+  bool autoLaunchServer() const {
+    return m_autoLaunch;
+  }
+  void setAutoLaunchServer(bool enable);
+
+  bool killServerOnExit() const {
+    return m_killOnExit;
+  }
+  void setKillServerOnExit(bool enable);
+
   void start();
+  // Starts a detached server process. Returns false if it could not be spawned.
+  bool launchServer();
   void resetReadings();
 
 signals:
@@ -51,6 +63,8 @@ signals:
 
 private:
   void connectToServer();
+  void maybeAutoLaunch();
+  void stopLaunchedServer();
   void sendCommand(const QString &cmd);
   void sendJson(const QJsonObject &object);
   void sendIntervalToServer();
@@ -78,5 +92,9 @@ private:
   bool m_connected = false;
   bool m_darkMode = true;
   bool m_awaitingReply = false;
+  bool m_autoLaunch = false;
+  bool m_launchAttempted = false;
+  bool m_killOnExit = true;
+  qint64 m_serverPid = 0;
   int m_intervalMs = 1000;
 };

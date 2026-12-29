@@ -5,6 +5,7 @@
 #include "UiStyle.hpp"
 
 #include <QAction>
+#include <QCheckBox>
 #include <QCloseEvent>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -172,6 +173,7 @@ MainWindow::MainWindow(ClientBackend &backend, QWidget *parent) :
   m_statusLabel = new QLabel(m_footer);
   m_statusLabel->setMinimumWidth(110);
   m_statusLabel->setFont(sizedFont(m_statusLabel->font(), kFontStatus));
+  m_launchButton = new QPushButton(QStringLiteral("Launch server"), m_footer);
   m_elapsedLabel = new QLabel(m_footer);
   m_elapsedLabel->setAlignment(Qt::AlignCenter);
   QFont elapsedFont = m_elapsedLabel->font();
@@ -184,6 +186,7 @@ MainWindow::MainWindow(ClientBackend &backend, QWidget *parent) :
   auto *settingsButton = new QPushButton(QStringLiteral("Settings"), m_footer);
 
   footerLayout->addWidget(m_statusLabel);
+  footerLayout->addWidget(m_launchButton);
   footerLayout->addWidget(m_elapsedLabel, 1);
   footerLayout->addWidget(m_resetButton);
   footerLayout->addWidget(settingsButton);
@@ -203,6 +206,7 @@ MainWindow::MainWindow(ClientBackend &backend, QWidget *parent) :
           [this](const QModelIndex &index) { m_model->setNodeExpanded(index, false); });
   connect(m_model, &QAbstractItemModel::modelReset, this, &MainWindow::restoreExpandedState);
   connect(m_resetButton, &QPushButton::clicked, &m_backend, &ClientBackend::resetReadings);
+  connect(m_launchButton, &QPushButton::clicked, &m_backend, &ClientBackend::launchServer);
   connect(settingsButton, &QPushButton::clicked, this, &MainWindow::openSettings);
   connect(&m_backend, &ClientBackend::statusTextChanged, this, &MainWindow::updateFooter);
   connect(&m_backend, &ClientBackend::elapsedTextChanged, this, &MainWindow::updateFooter);
@@ -278,6 +282,7 @@ void MainWindow::updateFooter() {
                                    .arg((active ? theme.accent : theme.warning).name()));
   m_elapsedLabel->setText(m_backend.elapsedText());
   m_resetButton->setEnabled(active);
+  m_launchButton->setVisible(!active);
 }
 
 void MainWindow::showContextMenu(const QPoint &pos) {
@@ -336,6 +341,14 @@ void MainWindow::openSettings() {
   interval->setValue(m_backend.intervalMs());
   form->addRow(QStringLiteral("Read interval"), interval);
 
+  auto *autoLaunch = new QCheckBox(QStringLiteral("Launch server automatically"), &dialog);
+  autoLaunch->setChecked(m_backend.autoLaunchServer());
+  form->addRow(QString(), autoLaunch);
+
+  auto *killOnExit = new QCheckBox(QStringLiteral("Stop launched server on exit"), &dialog);
+  killOnExit->setChecked(m_backend.killServerOnExit());
+  form->addRow(QString(), killOnExit);
+
   auto *resetOrder = new QPushButton(QStringLiteral("Reset sensor order"), &dialog);
   form->addRow(QString(), resetOrder);
 
@@ -367,6 +380,10 @@ void MainWindow::openSettings() {
   connect(&m_backend, &ClientBackend::darkModeChanged, &dialog, applyHintStyle);
   connect(interval, &QSpinBox::valueChanged, this,
           [this](int value) { m_backend.setIntervalMs(value); });
+  connect(autoLaunch, &QCheckBox::toggled, this,
+          [this](bool on) { m_backend.setAutoLaunchServer(on); });
+  connect(killOnExit, &QCheckBox::toggled, this,
+          [this](bool on) { m_backend.setKillServerOnExit(on); });
   connect(resetOrder, &QPushButton::clicked, m_model, &MonitorModel::resetSensorOrder);
 
   dialog.exec();

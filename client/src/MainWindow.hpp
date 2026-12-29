@@ -34,5 +34,6 @@ private:
   QLabel *m_statusLabel = nullptr;
   QLabel *m_elapsedLabel = nullptr;
   QPushButton *m_resetButton = nullptr;
+  QPushButton *m_launchButton = nullptr;
   QWidget *m_footer = nullptr;
 };

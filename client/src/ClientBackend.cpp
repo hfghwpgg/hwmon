@@ -12,8 +12,12 @@
 #include <QJsonParseError>
 #include <QLocalSocket>
 #include <QPalette>
+#include <QProcess>
+#include <QStandardPaths>
 #include <QSettings>
 #include <QTimer>
+#include <csignal>
+#include <sys/types.h>
 #include <utility>
 
 ClientBackend::ClientBackend(QString dataFile, QObject *parent) :
@@ -30,6 +34,8 @@ ClientBackend::ClientBackend(QString dataFile, QObject *parent) :
   QSettings settings;
   m_darkMode = settings.value(QStringLiteral("darkMode"), true).toBool();
   m_intervalMs = qBound(50, settings.value(QStringLiteral("intervalMs"), 1000).toInt(), 60000);
+  m_autoLaunch = settings.value(QStringLiteral("autoLaunchServer"), false).toBool();
+  m_killOnExit = settings.value(QStringLiteral("killServerOnExit"), true).toBool();
   m_statusText = m_fileMode ? QStringLiteral("File mode") : QStringLiteral("Disconnected");
 
   m_model->setDarkTheme(m_darkMode);
@@ -42,6 +48,7 @@ ClientBackend::ClientBackend(QString dataFile, QObject *parent) :
   connect(m_socket, &QLocalSocket::connected, this, [this] {
     m_buffer.clear();
     m_awaitingReply = false;
+    m_launchAttempted = false;
     setConnected(true);
     setStatus(QStringLiteral("Connected"));
     sendIntervalToServer();
@@ -62,6 +69,7 @@ ClientBackend::ClientBackend(QString dataFile, QObject *parent) :
     }
   });
   connect(m_clockTimer, &QTimer::timeout, this, &ClientBackend::updateElapsed);
+  connect(qApp, &QCoreApplication::aboutToQuit, this, &ClientBackend::stopLaunchedServer);
 }
 
 void ClientBackend::setDarkMode(bool dark) {
@@ -88,6 +96,58 @@ void ClientBackend::setIntervalMs(int ms) {
   settings.setValue(QStringLiteral("intervalMs"), m_intervalMs);
   emit intervalMsChanged();
   sendIntervalToServer();
+}
+
+void ClientBackend::setAutoLaunchServer(bool enable) {
+  if (m_autoLaunch == enable) {
+    return;
+  }
+  m_autoLaunch = enable;
+  QSettings settings;
+  settings.setValue(QStringLiteral("autoLaunchServer"), m_autoLaunch);
+  if (m_autoLaunch && !m_connected && m_socket->state() == QLocalSocket::UnconnectedState) {
+    maybeAutoLaunch();
+  }
+}
+
+void ClientBackend::setKillServerOnExit(bool enable) {
+  if (m_killOnExit == enable) {
+    return;
+  }
+  m_killOnExit = enable;
+  QSettings settings;
+  settings.setValue(QStringLiteral("killServerOnExit"), m_killOnExit);
+}
+
+// Only a server this client launched is stopped; one started elsewhere is left alone.
+void ClientBackend::stopLaunchedServer() {
+  if (!m_killOnExit || m_serverPid <= 0) {
+    return;
+  }
+  // Guard against pid reuse after the server exited on its own.
+  QFile comm(QStringLiteral("/proc/%1/comm").arg(m_serverPid));
+  if (comm.open(QIODevice::ReadOnly) && comm.readAll().trimmed() == "hwmon-server") {
+    ::kill(static_cast<pid_t>(m_serverPid), SIGTERM);
+  }
+  m_serverPid = 0;
+}
+
+bool ClientBackend::launchServer() {
+  const QString name = QStringLiteral("hwmon-server");
+  // Prefer the binary shipped next to the client, then fall back to PATH.
+  QString program = QStandardPaths::findExecutable(name, {QCoreApplication::applicationDirPath()});
+  if (program.isEmpty()) {
+    program = QStandardPaths::findExecutable(name);
+  }
+  if (program.isEmpty()) {
+    setStatus(QStringLiteral("Server binary not found"));
+    return false;
+  }
+  if (!QProcess::startDetached(program, {}, QString(), &m_serverPid)) {
+    setStatus(QStringLiteral("Failed to launch server"));
+    return false;
+  }
+  return true;
 }
 
 void ClientBackend::start() {
@@ -119,6 +179,15 @@ void ClientBackend::connectToServer() {
     return;
   }
   m_socket->connectToServer(QStringLiteral("hwmon"));
+}
+
+void ClientBackend::maybeAutoLaunch() {
+  // A second server cannot bind the socket, so launch at most once per outage.
+  if (!m_autoLaunch || m_launchAttempted || m_fileMode) {
+    return;
+  }
+  m_launchAttempted = true;
+  launchServer();
 }
 
 void ClientBackend::sendCommand(const QString &cmd) {
@@ -192,6 +261,7 @@ void ClientBackend::handleDisconnected() {
   }
   setConnected(false);
   setStatus(QStringLiteral("Disconnected"));
+  maybeAutoLaunch();
 }
 
 void ClientBackend::poll() {
