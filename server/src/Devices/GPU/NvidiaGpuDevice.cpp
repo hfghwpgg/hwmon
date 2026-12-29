@@ -4,6 +4,7 @@
 #include <format>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <set>
 #include <spdlog/spdlog.h>
 #include <string>
@@ -11,6 +12,7 @@
 
 #include "Devices/Device.hpp"
 #include "GpuDetector.hpp"
+#include "Libraries/NvApiLibrary.hpp"
 #include "Libraries/NvmlLibrary.hpp"
 #include "Sensor/Source.hpp"
 #include "Sensor/Transform.hpp"
@@ -59,6 +61,7 @@ void NvidiaGpuDevice::initialize() {
 
 void NvidiaGpuDevice::read() {
   readNvml();
+  readNvApi();
   for (const auto &sensor : sensors) {
     sensor->updateValue();
   }
@@ -162,8 +165,63 @@ bool NvidiaGpuDevice::setupNvml() {
         name);
   }
 
+  setupNvApi();
+
   SPDLOG_INFO("using NVML for {}", name);
   return true;
+}
+
+// NvAPI is strictly optional: it only adds the hotspot and VRAM temperatures and core voltage
+void NvidiaGpuDevice::setupNvApi() {
+  nvapi = NvApiLibrary::acquire();
+  if (nvapi == nullptr)
+    return;
+
+  const auto temperatures = nvapi->findGpu(card.pciAddress, nvapiGpu)
+                                ? nvapi->readTemperatures(nvapiGpu)
+                                : std::nullopt;
+  if (!temperatures) {
+    SPDLOG_DEBUG("NvAPI: no thermals available for {}", card.pciAddress);
+    nvapi.reset();
+    return;
+  }
+
+  auto addTemperature = [this](const char *sensorName) {
+    return Sensor::addPushSensor<ScaleTransform>(
+        sensors, {.name = sensorName, .type = SensorType::TEMPERATURE, .rawDivider = 1}, name);
+  };
+  if (temperatures->hotspot)
+    nvapiSensors.hotspot = addTemperature("GPU hotspot");
+  if (temperatures->vram)
+    nvapiSensors.vram = addTemperature("GPU memory");
+
+  if (nvapi->readCoreVoltage(nvapiGpu)) {
+    // already in volts, so no scaling
+    nvapiSensors.voltage = Sensor::addPushSensor<ScaleTransform>(
+        sensors, {.name = "GPU core voltage", .type = SensorType::VOLTAGE, .rawDivider = 1}, name);
+  }
+
+  if (nvapiSensors.hotspot == nullptr && nvapiSensors.vram == nullptr &&
+      nvapiSensors.voltage == nullptr)
+    nvapi.reset();
+}
+
+void NvidiaGpuDevice::readNvApi() {
+  if (nvapi == nullptr)
+    return;
+
+  if (nvapiSensors.voltage != nullptr) {
+    if (const auto volts = nvapi->readCoreVoltage(nvapiGpu))
+      nvapiSensors.voltage->setValue(*volts);
+  }
+
+  const auto temperatures = nvapi->readTemperatures(nvapiGpu);
+  if (!temperatures)
+    return;
+  if (nvapiSensors.hotspot != nullptr && temperatures->hotspot)
+    nvapiSensors.hotspot->setValue(*temperatures->hotspot);
+  if (nvapiSensors.vram != nullptr && temperatures->vram)
+    nvapiSensors.vram->setValue(*temperatures->vram);
 }
 
 void NvidiaGpuDevice::readNvml() {

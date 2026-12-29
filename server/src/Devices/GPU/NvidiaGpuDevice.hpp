@@ -6,6 +6,7 @@
 
 #include "Devices/Device.hpp"
 #include "GpuDetector.hpp"
+#include "Libraries/NvApiLibrary.hpp"
 #include "Libraries/NvmlLibrary.hpp"
 #include "Sensor/Source.hpp"
 
@@ -40,6 +41,13 @@ private:
     PushSource *decoderUtil = nullptr;
   };
 
+  // readings NVML doesn't report; only present when NvAPI answers
+  struct NvApiSensors {
+    PushSource *hotspot = nullptr;
+    PushSource *vram = nullptr;
+    PushSource *voltage = nullptr;
+  };
+
   const GpuCardInfo card;
   std::set<std::filesystem::path> &hwmonPaths;
   const bool allowNvml;
@@ -48,8 +56,14 @@ private:
   nvmlDevice_t handle = nullptr;
   NvmlSensors nvmlSensors;
 
+  std::shared_ptr<NvApiLibrary> nvapi;
+  NvApiGpu nvapiGpu;
+  NvApiSensors nvapiSensors;
+
   bool setupNvml();
   void readNvml();
+  void setupNvApi();
+  void readNvApi();
   void addHwmonSensors();
   [[nodiscard]] std::string sysfsName() const;
 };

@@ -16,6 +16,8 @@ add_executable(hwmon_tests
     "test_cpu_device.cpp"
     "test_gpu_detector.cpp"
     "test_amd_gpu_device.cpp"
+    "test_nvidia_gpu_device.cpp"
+    "test_nvapi_library.cpp"
     "test_runner.cpp"
     "test_uds_server.cpp"
 )
